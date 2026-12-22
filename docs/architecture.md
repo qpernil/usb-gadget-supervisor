@@ -209,3 +209,24 @@ capabilities, and launch the approved worker identity. It must not parse APDUs,
 CTAP messages, Trezor protobufs, PINs, seeds, or private keys. Process
 separation reduces privilege exposure; it does not make a Raspberry Pi
 tamper-resistant hardware.
+
+## Service isolation
+
+The systemd template shares a private mount namespace with the worker.
+System files are read-only. The supervisor needs writable ConfigFS, runtime
+locks and state directories, and mounts FunctionFS under `/dev`. It needs
+mount and module capabilities for the USB and BSC profiles, file ownership
+and permission capabilities for provisioning, and credential and signal
+capabilities to drop and supervise the worker. Local and netlink sockets
+support control and device discovery. The syscall filter permits service,
+mount, module and identity operations. Home directories are inaccessible,
+temporary directories are private and exec cannot grant new privileges.
+
+The [controller-free sandbox checks](raspberry-pi-validation.md#sandbox-validation-without-a-usb-controller)
+cover the privilege boundary, process lifecycle and an unbound FunctionFS mount.
+Qualify a unit on its target kernel with `systemd-analyze verify` and
+`systemd-analyze security`, then run the [Raspberry Pi validation](raspberry-pi-validation.md)
+for both worker profiles, including reload, restart and shutdown. Check
+FunctionFS visibility from the service namespace and inspect the journal
+for denied operations. The portable worker harness cannot validate these
+kernel and systemd restrictions.

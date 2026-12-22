@@ -52,6 +52,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo build --locked
+          sed "s|^ExecStart=[^ ]*|ExecStart=$PWD/target/debug/usb-gadget-supervisor|" systemd/usb-gadget-supervisor@.service > "$RUNNER_TEMP/usb-gadget-supervisor@.service"
+          systemd-analyze verify "$RUNNER_TEMP/usb-gadget-supervisor@.service"
           sudo python3 tests/device_mode.py "$PWD/target/debug/usb-gadget-supervisor"
         working-directory: usb-gadget-supervisor
       - name: Clippy

@@ -8,6 +8,41 @@ It does not depend on a named deployment host or login account.
 The USB checklist below applies to each USB profile on its target Pi kernel.
 For `mode = "device"`, use the device-profile checks at the end.
 
+## Sandbox validation without a USB controller
+
+On a Raspberry Pi 3B+ with Linux `6.18.65+rpt-rpi-v8` and systemd 257.13,
+`systemd-analyze verify` accepted both templates. With the same analyzer,
+`systemd-analyze security --offline=yes` rated the unrestricted template
+9.4 (UNSAFE) and the [sandboxed template](../systemd/usb-gadget-supervisor@.service)
+5.5 (MEDIUM). This score measures the configured restrictions. USB behavior
+requires separate tests.
+
+The following checks passed with the template's sandbox directives applied
+to transient services. The supervisor was the [ARM64 prebuilt](../prebuilt/aarch64/README.md)
+from `7562838`. The tests used resource limits, a unique root-owned profile
+and a disposable directory bind-mounted over `/var/lib` for isolation.
+Verify a marker inside that mount **before** starting the supervisor.
+`ReadWritePaths=/var/lib` alone exposes the host state directory.
+
+- The process saw read-only `/etc`, `/usr` and `/opt`, masked home directories,
+  writable `/run` and ConfigFS, and an active seccomp filter. Local
+  `SOCK_SEQPACKET` traffic worked. IPv4 and IPv6 socket creation failed.
+- In device mode the supervisor passed `/dev/null` on FD 3 to
+  `/usr/bin/sleep` as `nobody`. The worker had no supplementary groups or
+  effective capabilities, had `NoNewPrivs=1`, and shared the supervisor's
+  mount namespace. Its state and runtime directories were mode `0700`.
+  SIGHUP replaced only the worker. Restart replaced both processes and
+  shutdown removed the runtime directory.
+- A separate probe loaded `libcomposite`, created an unbound ConfigFS gadget
+  and mounted FunctionFS with the supervisor's mount options. An unprivileged
+  child saw the mount and could not read root-owned `ep0` (mode `0600`).
+  Teardown removed the mount, gadget and temporary modules.
+
+This board had no USB device controller and its kernel lacked
+`CONFIG_USB_DUMMY_HCD`. The USB profile checks below still require a
+gadget-capable target, including enumeration, traffic, reload, restart and
+shutdown with both virtual devices.
+
 ## Preflight
 
 ```sh
@@ -29,7 +64,8 @@ systemctl --no-pager --full status \
   usb-gadget-supervisor@virtual-yubikey.service
 journalctl -u usb-gadget-supervisor@virtual-yubikey.service -b --no-pager
 cat /sys/class/udc/*/state
-mount | grep ffs-virtual-yubikey
+supervisor_pid=$(systemctl show -p MainPID --value usb-gadget-supervisor@virtual-yubikey.service)
+sudo findmnt --task "$supervisor_pid" --types functionfs
 ```
 
 With a data-capable cable attached, the selected UDC should reach

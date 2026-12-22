@@ -9,6 +9,26 @@ StartLimitBurst=5
 Type=simple
 User=root
 Group=root
+# Neither the supervisor nor a worker needs privilege gains through exec.
+NoNewPrivileges=yes
+# Mount USB filesystems, load BSC modules, manage directories, drop the
+# worker credentials and signal that worker after its UID changes.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_MODULE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL
+# Workers share the supervisor mount namespace. Keep system files read-only
+# while allowing profile-specific state, locks and the ConfigFS gadget tree.
+ProtectSystem=strict
+ReadWritePaths=/var/lib /run /sys/kernel/config
+# Profiles and binaries live in system directories.
+ProtectHome=yes
+PrivateTmp=yes
+# Control sockets are local. Device management may query the kernel.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+# The service uses the native ABI and ordinary scheduling.
+LockPersonality=yes
+RestrictRealtime=yes
+# Permit FunctionFS, ConfigFS, module loading and changes of credentials.
+SystemCallFilter=@system-service @mount @module @setuid
+SystemCallErrorNumber=EPERM
 ExecStart=/opt/usb-gadget-supervisor/usb-gadget-supervisor --profile /opt/usb-gadget-supervisor/profiles/%i.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure

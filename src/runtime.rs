@@ -1277,7 +1277,9 @@ fn ensure_configfs() -> io::Result<bool> {
         true
     };
     if !Path::new(GADGET_ROOT).is_dir() {
-        let status = Command::new("modprobe").arg("libcomposite").status()?;
+        let status = Command::new("/usr/sbin/modprobe")
+            .arg("libcomposite")
+            .status()?;
         if !status.success() {
             return Err(io::Error::other(format!(
                 "modprobe libcomposite exited with {status}"
