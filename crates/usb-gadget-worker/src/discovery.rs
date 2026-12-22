@@ -5,7 +5,6 @@ use crate::{
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::io;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
 const USB_REQ_GET_DESCRIPTOR: u8 = 0x06;
@@ -471,27 +470,16 @@ pub unsafe extern "C" fn ugsp_discover_usb_personality(
     output: *mut *mut u8,
     output_length: *mut usize,
 ) -> bool {
-    if output.is_null() || output_length.is_null() {
-        return false;
-    }
-    unsafe {
-        *output = ptr::null_mut();
-        *output_length = 0;
-    }
-    let Some(callback) = callback else {
-        return false;
-    };
-    let speed = match speed {
-        0 => UsbSpeed::LowSpeed,
-        1 => UsbSpeed::FullSpeed,
-        2 => UsbSpeed::HighSpeed,
-        _ => return false,
-    };
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    let encode = || {
+        let callback = callback
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing callback"))?;
+        let speed = crate::ffi_speed(speed)?;
         discover(speed, |setup, out_data| {
             let setup = setup.encode();
             let mut response = ptr::null();
             let mut response_length = 0;
+            // SAFETY: The callback and context are supplied as a pair. Inputs and
+            // response slots remain live for the synchronous transfer.
             let handled = unsafe {
                 callback(
                     context,
@@ -505,35 +493,26 @@ pub unsafe extern "C" fn ugsp_discover_usb_personality(
             if !handled {
                 return Ok(None);
             }
-            if response_length != 0 && response.is_null() {
-                return invalid("firmware callback returned a null response");
-            }
-            let response = if response_length == 0 {
-                Vec::new()
-            } else {
-                unsafe { std::slice::from_raw_parts(response, response_length) }.to_vec()
+            // SAFETY: the callback lends its response through the next call.
+            let response = unsafe {
+                crate::ffi_bytes(&crate::UgspBytes {
+                    data: response,
+                    length: response_length,
+                })?
             };
             Ok(Some(response))
         })?
         .to_cbor()
-    }));
-    let Ok(Ok(encoded)) = result else {
-        return false;
     };
-    let bytes = encoded.into_boxed_slice();
-    let length = bytes.len();
-    let raw = Box::into_raw(bytes).cast::<u8>();
-    unsafe {
-        *output = raw;
-        *output_length = length;
-    }
-    true
+    // SAFETY: the C caller reserves disjoint slots for the returned buffer and length.
+    unsafe { crate::publish_cbor(output, output_length, encode) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ugsp_personality_cbor_free(bytes: *mut u8, length: usize) {
     if !bytes.is_null() {
         let slice = ptr::slice_from_raw_parts_mut(bytes, length);
+        // SAFETY: The caller returns the original allocation and length once.
         drop(unsafe { Box::from_raw(slice) });
     }
 }

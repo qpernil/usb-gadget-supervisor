@@ -91,46 +91,55 @@ fn run() -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn install_signal_handlers() -> io::Result<SignalWakeup> {
-    unsafe fn wake_supervisor() {
+    fn wake_supervisor() {
         let descriptor = SIGNAL_WRITE_FD.load(Ordering::Relaxed);
         if descriptor >= 0 {
             let byte = 1_u8;
-            let _ = unsafe { libc::write(descriptor, (&byte as *const u8).cast(), 1) };
+            // SAFETY: errno is local to the interrupted thread. The live
+            // byte is valid for the duration of the signal-safe write.
+            unsafe {
+                let errno = libc::__errno_location();
+                let saved = *errno;
+                libc::write(descriptor, (&byte as *const u8).cast(), 1);
+                *errno = saved;
+            }
         }
     }
     unsafe extern "C" fn stop(_signal: i32) {
         STOP_REQUESTED.store(true, Ordering::Relaxed);
-        unsafe { wake_supervisor() };
+        wake_supervisor();
     }
     unsafe extern "C" fn restart(_signal: i32) {
         RESTART_REQUESTED.store(true, Ordering::Relaxed);
-        unsafe { wake_supervisor() };
+        wake_supervisor();
     }
     unsafe extern "C" fn child_changed(_signal: i32) {
-        unsafe { wake_supervisor() };
+        wake_supervisor();
     }
 
     let mut descriptors = [-1; 2];
-    if unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: pipe2 returned two new owned descriptors.
-    let read = unsafe { File::from_raw_fd(descriptors[0]) };
-    // SAFETY: pipe2 returned two new owned descriptors.
-    let write = unsafe { File::from_raw_fd(descriptors[1]) };
+    // SAFETY: pipe2 fills the two slots on success and transfers each
+    // descriptor exactly once into a separate File.
+    let [read, write] = unsafe {
+        if libc::pipe2(descriptors.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        descriptors.map(|fd| File::from_raw_fd(fd))
+    };
     SIGNAL_WRITE_FD.store(write.as_raw_fd(), Ordering::Relaxed);
 
-    // SAFETY: all handlers have the C signal-handler ABI. `stop` and `restart`
-    // only store to atomics, and each handler writes one byte to a nonblocking
-    // pipe using the async-signal-safe write(2) system call.
-    if unsafe { libc::signal(libc::SIGINT, stop as *const () as usize) } == libc::SIG_ERR
-        || unsafe { libc::signal(libc::SIGTERM, stop as *const () as usize) } == libc::SIG_ERR
-        || unsafe { libc::signal(libc::SIGHUP, restart as *const () as usize) } == libc::SIG_ERR
-        || unsafe { libc::signal(libc::SIGCHLD, child_changed as *const () as usize) }
-            == libc::SIG_ERR
-    {
-        SIGNAL_WRITE_FD.store(-1, Ordering::Relaxed);
-        return Err(io::Error::last_os_error());
+    for (signal, handler) in [
+        (libc::SIGINT, stop as unsafe extern "C" fn(i32)),
+        (libc::SIGTERM, stop),
+        (libc::SIGHUP, restart),
+        (libc::SIGCHLD, child_changed),
+    ] {
+        // SAFETY: these C handlers only access atomics and issue an
+        // async-signal-safe write while preserving the interrupted errno.
+        if unsafe { libc::signal(signal, handler as *const () as usize) } == libc::SIG_ERR {
+            SIGNAL_WRITE_FD.store(-1, Ordering::Relaxed);
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(SignalWakeup {
         read,

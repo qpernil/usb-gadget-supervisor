@@ -82,6 +82,7 @@ pub(crate) fn receive_packet(socket: &impl AsRawFd, flags: i32) -> io::Result<Ve
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
     message.msg_iov = &mut vector;
     message.msg_iovlen = 1;
+    // SAFETY: The iovec and its writable buffer live through this call.
     let result = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, flags) };
     if result < 0 {
         return Err(io::Error::last_os_error());

@@ -17,3 +17,6 @@ display-backends = { path = "../../../display-backends" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpiocdev-uapi = "0.7.0"
+
+[lints]
+workspace = true

@@ -11,3 +11,6 @@ publish = false
 libc = "0.2.191"
 usb-gadget-worker = { path = "../usb-gadget-worker" }
 usb-gadget-worker-io = { path = "../usb-gadget-worker-io" }
+
+[lints]
+workspace = true

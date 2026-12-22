@@ -478,24 +478,64 @@ pub struct UgspPersonalityBuilder {
     webusb: Option<WebUsb>,
 }
 
+/// Both C entry points transfer ownership of the same boxed CBOR slice.
+/// The caller supplies two disjoint writable slots, possibly uninitialized.
+unsafe fn publish_cbor(
+    output: *mut *mut u8,
+    length: *mut usize,
+    encode: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> bool {
+    if output.is_null() || length.is_null() {
+        return false;
+    }
+    // SAFETY: the caller owns both non-null output slots exclusively for
+    // this call. MaybeUninit allows writing them without reading old values.
+    let (output, length) = unsafe {
+        (
+            &mut *output.cast::<std::mem::MaybeUninit<*mut u8>>(),
+            &mut *length.cast::<std::mem::MaybeUninit<usize>>(),
+        )
+    };
+    output.write(ptr::null_mut());
+    length.write(0);
+    let Ok(Ok(encoded)) = catch_unwind(AssertUnwindSafe(encode)) else {
+        return false;
+    };
+    let bytes = encoded.into_boxed_slice();
+    length.write(bytes.len());
+    output.write(Box::into_raw(bytes).cast());
+    true
+}
+
 unsafe fn ffi_bytes(value: &UgspBytes) -> io::Result<Vec<u8>> {
-    if value.length != 0 && value.data.is_null() {
+    if value.length > isize::MAX as usize || (value.length != 0 && value.data.is_null()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "null byte slice",
+            "invalid byte slice",
         ));
     }
     Ok(if value.length == 0 {
         Vec::new()
     } else {
+        // SAFETY: The caller provides a live byte range. The nonempty length is bounded above.
         unsafe { slice::from_raw_parts(value.data, value.length) }.to_vec()
     })
+}
+
+/// The caller grants exclusive access to a live builder for the returned borrow.
+unsafe fn ffi_builder<'a>(
+    builder: *mut UgspPersonalityBuilder,
+) -> io::Result<&'a mut UgspPersonalityBuilder> {
+    // SAFETY: the handle contract covers alignment, initialization and exclusivity.
+    unsafe { builder.as_mut() }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "null builder"))
 }
 
 unsafe fn ffi_string(value: *const c_char) -> io::Result<String> {
     if value.is_null() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "null string"));
     }
+    // SAFETY: The caller provides a live NUL-terminated string.
     unsafe { CStr::from_ptr(value) }
         .to_str()
         .map(str::to_owned)
@@ -658,10 +698,23 @@ pub unsafe extern "C" fn ugsp_personality_builder_new(
 ) -> *mut UgspPersonalityBuilder {
     let result = catch_unwind(AssertUnwindSafe(
         || -> io::Result<UgspPersonalityBuilder> {
-            let device = unsafe { device.as_ref() }
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "null USB device"))?;
+            let max_speed = ffi_speed(speed)?;
+            // SAFETY: the caller lends a device and its four NUL-terminated
+            // strings for this call. Copy the strings before returning.
+            let (device, manufacturer, product, serial_number, interface_name) = unsafe {
+                let device = device.as_ref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "null USB device")
+                })?;
+                (
+                    device,
+                    ffi_string(device.manufacturer)?,
+                    ffi_string(device.product)?,
+                    ffi_string(device.serial_number)?,
+                    ffi_string(device.interface_name)?,
+                )
+            };
             Ok(UgspPersonalityBuilder {
-                max_speed: ffi_speed(speed)?,
+                max_speed,
                 device: NativeDevice {
                     usb_version: device.usb_version,
                     vendor_id: device.vendor_id,
@@ -671,10 +724,10 @@ pub unsafe extern "C" fn ugsp_personality_builder_new(
                     device_subclass: device.device_subclass,
                     device_protocol: device.device_protocol,
                     max_packet_size_0: device.max_packet_size_0,
-                    manufacturer: unsafe { ffi_string(device.manufacturer)? },
-                    product: unsafe { ffi_string(device.product)? },
-                    serial_number: unsafe { ffi_string(device.serial_number)? },
-                    interface_name: unsafe { ffi_string(device.interface_name)? },
+                    manufacturer,
+                    product,
+                    serial_number,
+                    interface_name,
                 },
                 interfaces: Vec::new(),
                 microsoft_os_1: None,
@@ -702,10 +755,15 @@ pub unsafe extern "C" fn ugsp_personality_builder_add_interface(
     interface: *const UgspUsbInterface,
 ) -> bool {
     let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
-        let builder = unsafe { builder.as_mut() }
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "null builder"))?;
-        let interface = unsafe { interface.as_ref() }
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "null interface"))?;
+        // SAFETY: the caller lends a distinct readable interface and exclusive builder.
+        let (builder, interface) = unsafe {
+            (
+                ffi_builder(builder)?,
+                interface
+                    .as_ref()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "null interface"))?,
+            )
+        };
         if builder
             .interfaces
             .iter()
@@ -727,6 +785,7 @@ pub unsafe extern "C" fn ugsp_personality_builder_add_interface(
             transfer_type: interface.transfer_type,
             max_packet_size: interface.max_packet_size,
             interval: interface.interval,
+            // SAFETY: The interface contract covers the declared byte range.
             class_descriptors: unsafe { ffi_bytes(&interface.class_descriptors)? },
         });
         Ok(())
@@ -747,9 +806,10 @@ pub unsafe extern "C" fn ugsp_personality_builder_set_serial_number(
     serial_number: *const c_char,
 ) -> bool {
     let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
-        let builder = unsafe { builder.as_mut() }
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "null builder"))?;
-        builder.device.serial_number = unsafe { ffi_string(serial_number)? };
+        // SAFETY: the C caller lends an exclusive builder and readable C string.
+        unsafe {
+            ffi_builder(builder)?.device.serial_number = ffi_string(serial_number)?;
+        }
         Ok(())
     }));
     matches!(result, Ok(Ok(())))
@@ -771,8 +831,8 @@ pub unsafe extern "C" fn ugsp_personality_builder_add_microsoft_compatible_id(
     sub_compatible_id: *const c_char,
 ) -> bool {
     let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
-        let builder = unsafe { builder.as_mut() }
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "null builder"))?;
+        // SAFETY: the C caller grants exclusive access to this live builder.
+        let builder = unsafe { ffi_builder(builder)? };
         if vendor_code == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -788,11 +848,11 @@ pub unsafe extern "C" fn ugsp_personality_builder_add_microsoft_compatible_id(
                 "conflicting Microsoft OS vendor codes",
             ));
         }
-        microsoft.compatible_ids.push(MicrosoftCompatibleId::new(
-            interface,
-            unsafe { ffi_string(compatible_id)? },
-            unsafe { ffi_string(sub_compatible_id)? },
-        ));
+        // SAFETY: the caller keeps both compatible IDs NUL-terminated and readable.
+        let (id, sub_id) = unsafe { (ffi_string(compatible_id)?, ffi_string(sub_compatible_id)?) };
+        microsoft
+            .compatible_ids
+            .push(MicrosoftCompatibleId::new(interface, id, sub_id));
         Ok(())
     }));
     matches!(result, Ok(Ok(())))
@@ -814,11 +874,12 @@ pub unsafe extern "C" fn ugsp_personality_builder_set_webusb(
     landing_page: *const c_char,
 ) -> bool {
     let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
-        let builder = unsafe { builder.as_mut() }
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "null builder"))?;
+        // SAFETY: the C caller grants exclusive access to this live builder.
+        let builder = unsafe { ffi_builder(builder)? };
         builder.webusb = if enabled == 0 {
             None
         } else {
+            // SAFETY: An enabled landing page is a live C string.
             Some(WebUsb::new(version, vendor_code, unsafe {
                 ffi_string(landing_page)?
             }))
@@ -842,29 +903,14 @@ pub unsafe extern "C" fn ugsp_personality_builder_finish(
     output: *mut *mut u8,
     output_length: *mut usize,
 ) -> bool {
-    if output.is_null() || output_length.is_null() {
-        return false;
-    }
-    unsafe {
-        *output = ptr::null_mut();
-        *output_length = 0;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<Vec<u8>> {
+    let encode = || {
+        // SAFETY: the caller lends a live builder until serialization completes.
         let builder = unsafe { builder.as_ref() }
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "null builder"))?;
         builder.personality()?.to_cbor()
-    }));
-    let Ok(Ok(encoded)) = result else {
-        return false;
     };
-    let bytes = encoded.into_boxed_slice();
-    let length = bytes.len();
-    let raw = Box::into_raw(bytes).cast::<u8>();
-    unsafe {
-        *output = raw;
-        *output_length = length;
-    }
-    true
+    // SAFETY: the C contract reserves both output slots through the call.
+    unsafe { publish_cbor(output, output_length, encode) }
 }
 
 #[unsafe(no_mangle)]
@@ -876,6 +922,7 @@ pub unsafe extern "C" fn ugsp_personality_builder_finish(
 /// `ugsp_personality_builder_new` that has not previously been freed.
 pub unsafe extern "C" fn ugsp_personality_builder_free(builder: *mut UgspPersonalityBuilder) {
     if !builder.is_null() {
+        // SAFETY: This is the unique handle originally returned by Box::into_raw.
         drop(unsafe { Box::from_raw(builder) });
     }
 }
@@ -980,20 +1027,34 @@ mod tests {
                 length: 0,
             },
         };
-        let builder = unsafe { ugsp_personality_builder_new(1, &device) };
-        assert!(!builder.is_null());
-        assert!(unsafe { ugsp_personality_builder_add_interface(builder, &interface) });
-        let mut output = ptr::null_mut();
-        let mut output_length = 0;
-        assert!(unsafe {
-            ugsp_personality_builder_finish(builder, &mut output, &mut output_length)
-        });
-        let encoded = unsafe { slice::from_raw_parts(output, output_length) };
+        // SAFETY: the test owns the device, interface and all backing
+        // strings. The successful finish returns an owned slice and length.
+        let (builder, output, output_length, encoded) = unsafe {
+            let builder = ugsp_personality_builder_new(1, &device);
+            assert!(!builder.is_null());
+            assert!(ugsp_personality_builder_add_interface(builder, &interface));
+            let mut output = ptr::null_mut();
+            let mut output_length = 0;
+            assert!(ugsp_personality_builder_finish(
+                builder,
+                &mut output,
+                &mut output_length
+            ));
+            (
+                builder,
+                output,
+                output_length,
+                slice::from_raw_parts(output, output_length),
+            )
+        };
         let decoded = UsbPersonality::from_cbor(encoded).unwrap();
         assert_eq!(&decoded.device_descriptor[8..12], &[0x09, 0x12, 0xc1, 0x53]);
         assert_eq!(decoded.configuration_descriptor[4], 1);
         assert_eq!(decoded.strings[2].descriptor[2], b'T');
-        unsafe { crate::discovery::ugsp_personality_cbor_free(output, output_length) };
-        unsafe { ugsp_personality_builder_free(builder) };
+        // SAFETY: the test releases both original allocations once, after decoding.
+        unsafe {
+            crate::discovery::ugsp_personality_cbor_free(output, output_length);
+            ugsp_personality_builder_free(builder);
+        }
     }
 }

@@ -66,7 +66,7 @@ pub(crate) struct Runtime {
 
 impl Runtime {
     pub(crate) fn setup(profile_path: PathBuf, profile: Profile) -> io::Result<Self> {
-        if unsafe { libc::geteuid() } != 0 {
+        if !usb_gadget_worker::unix::is_root() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "USB gadget setup needs root",
@@ -133,14 +133,9 @@ impl Runtime {
                     revents: 0,
                 },
             ];
-            let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, -1) };
-            if ready < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
-            }
+            let Some(_) = usb_gadget_worker::unix::poll(&mut pollfds, -1)? else {
+                continue;
+            };
             if pollfds[0].revents != 0 {
                 drain_signal_notifications(signal_fd)?;
                 if STOP_REQUESTED.load(Ordering::Relaxed) {
@@ -377,7 +372,7 @@ impl Runtime {
             .ep0
             .as_raw_fd();
         loop {
-            let length = unsafe { libc::read(ep0, events.as_mut_ptr().cast(), events.len()) };
+            let length = ep0_io(ep0, &mut events, false);
             if length < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() == io::ErrorKind::Interrupted {
@@ -905,24 +900,30 @@ fn expect_record(
     Ok(())
 }
 
+// A zero-length EP0 transfer still performs the syscall, including when
+// stalling a control request by transferring in the opposite direction.
+fn ep0_io(fd: i32, buffer: &mut [u8], write: bool) -> isize {
+    let ptr = if buffer.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        buffer.as_mut_ptr().cast::<c_void>()
+    };
+    // SAFETY: the exclusive slice covers exactly the transfer length. For
+    // zero-length transfers the kernel never dereferences the null pointer.
+    unsafe {
+        if write {
+            libc::write(fd, ptr.cast_const(), buffer.len())
+        } else {
+            libc::read(fd, ptr, buffer.len())
+        }
+    }
+}
+
 fn transfer_ep0(fd: i32, buffer: &mut [u8], write_transfer: bool) -> io::Result<()> {
     let mut offset = 0;
     loop {
-        let (pointer, length) = if buffer.is_empty() {
-            (std::ptr::null_mut(), 0)
-        } else {
-            (
-                unsafe { buffer.as_mut_ptr().add(offset) }.cast::<c_void>(),
-                buffer.len() - offset,
-            )
-        };
-        let transferred = unsafe {
-            if write_transfer {
-                libc::write(fd, pointer.cast_const(), length)
-            } else {
-                libc::read(fd, pointer, length)
-            }
-        };
+        let length = buffer.len() - offset;
+        let transferred = ep0_io(fd, &mut buffer[offset..], write_transfer);
         if transferred >= 0 {
             let transferred = transferred as usize;
             if write_transfer {
@@ -963,14 +964,9 @@ fn transfer_ep0(fd: i32, buffer: &mut [u8], write_transfer: bool) -> io::Result<
             },
             revents: 0,
         };
-        let ready = unsafe { libc::poll(&mut waiter, 1, -1) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
+        let Some(_) = usb_gadget_worker::unix::poll(std::slice::from_mut(&mut waiter), -1)? else {
+            continue;
+        };
         if waiter.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             return Err(io::Error::from_raw_os_error(libc::ESHUTDOWN));
         }
@@ -982,13 +978,7 @@ fn control_request_cancelled(error: &io::Error) -> bool {
 }
 
 fn stall_ep0(fd: i32, direction_in: bool) -> io::Result<()> {
-    let result = unsafe {
-        if direction_in {
-            libc::read(fd, std::ptr::null_mut(), 0)
-        } else {
-            libc::write(fd, std::ptr::null(), 0)
-        }
-    };
+    let result = ep0_io(fd, &mut [], !direction_in);
     if result < 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() == Some(libc::EL2HLT) {
@@ -1039,6 +1029,7 @@ fn gpio_line_request(resource: &GpioLinesResource) -> gpiocdev_uapi::v2::LineReq
 fn drain_signal_notifications(fd: i32) -> io::Result<()> {
     let mut bytes = [0_u8; 64];
     loop {
+        // SAFETY: The stack array is writable for exactly the supplied size.
         let length = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
         if length > 0 {
             continue;
@@ -1262,9 +1253,7 @@ fn acquire_lock(path: &Path) -> io::Result<File> {
         .truncate(false)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    lock.try_lock()?;
     Ok(lock)
 }
 
@@ -1377,6 +1366,7 @@ fn stop_worker(worker: &mut Option<Child>) -> io::Result<()> {
 }
 
 fn signal_child(child: &Child, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: kill takes the child PID and signal by value.
     if unsafe { libc::kill(child.id() as _, signal) } != 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {
@@ -1404,6 +1394,7 @@ fn mount_filesystem(
     let data = options
         .as_ref()
         .map_or(std::ptr::null(), |value| value.as_ptr().cast::<c_void>());
+    // SAFETY: The C strings and optional data remain live through mount.
     if unsafe {
         libc::mount(
             source.as_ptr(),
@@ -1424,6 +1415,7 @@ fn unmount_filesystem(target: &Path, filesystem: &str) -> io::Result<bool> {
         return Ok(false);
     }
     let target = CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: target owns the NUL-terminated path throughout the call.
     if unsafe { libc::umount2(target.as_ptr(), 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1497,6 +1489,8 @@ fn spawn_unprivileged(
     let parent_pid = std::process::id() as libc::pid_t;
     let uid = identity.uid;
     let gid = identity.gid;
+    // SAFETY: The child uses only inherited scalar values, async-signal-safe
+    // operations and Linux prctl before exec. No parent locks are acquired.
     unsafe {
         command.pre_exec(move || {
             if descriptor != CONTROL_FD && libc::dup2(descriptor, CONTROL_FD) < 0 {
@@ -1532,7 +1526,7 @@ pub(crate) fn run_device(
     mut profile: Profile,
     signal_fd: i32,
 ) -> io::Result<()> {
-    if unsafe { libc::geteuid() } != 0 {
+    if !usb_gadget_worker::unix::is_root() {
         return invalid("device supervision needs root");
     }
     validate_root_owned_file(&profile_path, "profile")?;
@@ -1569,7 +1563,7 @@ pub(crate) fn run_device(
         let child = spawn_unprivileged(&mut command, &identity, device.as_raw_fd())?;
         drop(device);
         let mut worker = Some(child);
-        let result = (|| {
+        let result: io::Result<_> = (|| {
             loop {
                 if STOP_REQUESTED.load(Ordering::Relaxed)
                     || RESTART_REQUESTED.load(Ordering::Relaxed)
@@ -1584,14 +1578,11 @@ pub(crate) fn run_device(
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                if unsafe { libc::poll(&mut pollfd, 1, -1) } < 0 {
-                    let error = io::Error::last_os_error();
-                    if error.kind() != io::ErrorKind::Interrupted {
-                        return Err(error);
-                    }
-                } else {
-                    drain_signal_notifications(signal_fd)?;
-                }
+                let Some(_) = usb_gadget_worker::unix::poll(std::slice::from_mut(&mut pollfd), -1)?
+                else {
+                    continue;
+                };
+                drain_signal_notifications(signal_fd)?;
             }
         })();
         // There is no control channel to close; explicitly request a graceful exit.
