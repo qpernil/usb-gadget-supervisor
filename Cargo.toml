@@ -23,3 +23,9 @@ usb-gadget-worker = { path = "crates/usb-gadget-worker" }
 [target.'cfg(target_os = "linux")'.dependencies]
 gpiocdev-uapi = "0.7.0"
 raspberry-i2c-link = { path = "../raspberry-pi-i2c-target", default-features = false }
+
+[profile.dev-fast]
+inherits = "release"
+incremental = true
+codegen-units = 256
+lto = "off"
