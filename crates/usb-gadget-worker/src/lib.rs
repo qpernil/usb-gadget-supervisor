@@ -3,6 +3,8 @@
 #[cfg(unix)]
 pub mod control;
 mod discovery;
+#[cfg(unix)]
+pub mod unix;
 pub use discovery::{SetupPacket, discover};
 
 use serde::{Deserialize, Serialize};

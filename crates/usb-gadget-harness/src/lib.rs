@@ -2,8 +2,6 @@
 //! Device protocols belong in the consumer's tests, not in this crate.
 #![cfg(unix)]
 
-#[cfg(target_os = "linux")]
-use std::os::fd::FromRawFd;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -459,6 +457,7 @@ fn datagram_pair() -> io::Result<(UnixDatagram, UnixDatagram)> {
     for socket in [&pair.0, &pair.1] {
         let size: libc::c_int = (MAX_TRANSFER_LENGTH + 64) as _;
         // macOS's default Unix datagram buffer is too small for long transfers.
+        // SAFETY: The option pointer and length describe the same live integer.
         if unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
@@ -478,26 +477,8 @@ fn datagram_pair() -> io::Result<(UnixDatagram, UnixDatagram)> {
 fn control_pair() -> io::Result<(UnixDatagram, UnixDatagram)> {
     #[cfg(target_os = "linux")]
     {
-        let mut descriptors = [-1; 2];
-        // Linux exercises the production control socket kind; macOS preserves
-        // record boundaries and SCM_RIGHTS using Unix datagrams instead.
-        if unsafe {
-            libc::socketpair(
-                libc::AF_UNIX,
-                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-                0,
-                descriptors.as_mut_ptr(),
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(unsafe {
-            (
-                UnixDatagram::from_raw_fd(descriptors[0]),
-                UnixDatagram::from_raw_fd(descriptors[1]),
-            )
-        })
+        let (parent, child) = control::seqpacket_pair()?;
+        Ok((parent.into(), child.into()))
     }
     #[cfg(not(target_os = "linux"))]
     {

@@ -14,7 +14,7 @@ use raspberry_i2c_link::kernel_target::{
 use std::ffi::{CString, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown};
 use std::os::unix::net::UnixStream;
@@ -1300,24 +1300,8 @@ fn prepare_owned_directory(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
 }
 
 fn seqpacket_pair() -> io::Result<(UnixStream, UnixStream)> {
-    let mut fds = [-1; 2];
-    if unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-            0,
-            fds.as_mut_ptr(),
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe {
-        (
-            UnixStream::from_raw_fd(fds[0]),
-            UnixStream::from_raw_fd(fds[1]),
-        )
-    })
+    let (parent, child) = usb_gadget_worker::control::seqpacket_pair()?;
+    Ok((parent.into(), child.into()))
 }
 
 fn stop_worker(worker: &mut Option<Child>) -> io::Result<()> {
