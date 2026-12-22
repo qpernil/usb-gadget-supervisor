@@ -16,7 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1073,7 +1073,30 @@ fn validate_character_device(name: &str, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_root_owned_file(path: &Path, label: &str) -> io::Result<()> {
+fn validate_parents(path: &Path, label: &str) -> io::Result<()> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return invalid(format!("invalid {label} path"));
+    }
+    // Walk down from the trusted root. Each verified directory protects
+    // the next component from replacement by unprivileged accounts.
+    let mut parent = PathBuf::new();
+    for part in path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent"))?
+        .components()
+    {
+        parent.push(part);
+        validate_root_owned_directory(&parent, label)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_root_owned_file(path: &Path, label: &str) -> io::Result<()> {
+    validate_parents(path, label)?;
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file()
         || metadata.file_type().is_symlink()
@@ -1110,6 +1133,7 @@ fn validate_root_owned_directory(path: &Path, label: &str) -> io::Result<()> {
 }
 
 fn open_bsc_target(resource: &BscTargetResource) -> io::Result<(File, DriverGuard)> {
+    validate_parents(&resource.kernel_directory, "BSC kernel directory")?;
     validate_root_owned_directory(&resource.kernel_directory, "BSC kernel directory")?;
     validate_root_owned_file(
         &resource
@@ -1163,6 +1187,7 @@ fn open_bsc_target(resource: &BscTargetResource) -> io::Result<(File, DriverGuar
 }
 
 fn validate_worker_executable(path: &Path, identity: &WorkerIdentity) -> io::Result<()> {
+    validate_parents(path, "worker executable")?;
     let metadata = fs::symlink_metadata(path)?;
     let mode = metadata.mode();
     if !metadata.file_type().is_file()
@@ -1290,13 +1315,23 @@ fn select_udc(requested: Option<&str>) -> io::Result<String> {
 }
 
 fn prepare_owned_directory(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
-    fs::create_dir_all(path)?;
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
-        return invalid(format!("{} is not a real directory", path.display()));
+    validate_parents(path, "worker directory")?;
+    // Open exactly the final name. A trailing slash or dot would let the
+    // kernel follow a link before applying O_NOFOLLOW.
+    let path = path
+        .parent()
+        .and_then(|parent| path.file_name().map(|name| parent.join(name)))
+        .ok_or_else(|| io::Error::other("missing worker directory name"))?;
+    match fs::create_dir(&path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        result => result?,
     }
-    chown(path, Some(uid), Some(gid))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+    fchown(&dir, Some(uid), Some(gid))
 }
 
 fn seqpacket_pair() -> io::Result<(UnixStream, UnixStream)> {

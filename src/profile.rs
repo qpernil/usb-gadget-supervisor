@@ -451,9 +451,9 @@ fn validate_absolute(label: &str, path: &Path) -> io::Result<()> {
 
 fn validate_directory_under(label: &str, path: &Path, root: &Path) -> io::Result<()> {
     validate_absolute(label, path)?;
-    if path == root || !path.starts_with(root) {
+    if path.parent() != Some(root) {
         return invalid(format!(
-            "{label} must be a strict child of {}",
+            "{label} must be a direct child of {}",
             root.display()
         ));
     }
@@ -467,6 +467,14 @@ fn invalid<T>(message: impl Into<String>) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_directories_cannot_be_nested() {
+        for root in [Path::new("/run"), Path::new("/var/lib")] {
+            assert!(validate_directory_under("worker", &root.join("first/second"), root).is_err());
+            assert!(validate_directory_under("worker", &root.join("first"), root).is_ok());
+        }
+    }
 
     const VALID: &str = r#"
 schema = 1

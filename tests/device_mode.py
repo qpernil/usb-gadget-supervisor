@@ -14,10 +14,10 @@ if sys.platform != 'linux' or os.geteuid() != 0:
     sys.exit('Run on Linux as root, passing the built supervisor executable.')
 binary = str(Path(sys.argv[1]).resolve())
 account = pwd.getpwnam('nobody')
-with tempfile.TemporaryDirectory(prefix='supervisor-device-test-') as directory:
+with tempfile.TemporaryDirectory(dir='/run', prefix='supervisor-device-test-') as directory:
     base = Path(directory)
     base.chmod(0o755)
-    name = base.name
+    name = base.name + '-worker'
     state = Path('/var/lib') / name
     runtime = Path('/run') / name
     lock = Path('/run') / f'usb-gadget-supervisor-device-{name}.lock'
@@ -74,6 +74,23 @@ fd = 3
         assert result.returncode == 0, result.stderr.decode()
         assert state.stat().st_uid == account.pw_uid
         assert state.stat().st_mode & 0o777 == 0o700
+        unsafe = base / 'untrusted'
+        unsafe.mkdir()
+        candidate = unsafe / 'profile.toml'
+        candidate.write_bytes(profile.read_bytes())
+        os.chown(unsafe, account.pw_uid, account.pw_gid)
+        assert b'root-owned' in run(candidate).stderr
+        state.rmdir()
+        target = base / 'untouched'
+        target.mkdir()
+        target.chmod(0o755)
+        state.symlink_to(target)
+        try:
+            assert run().returncode != 0
+            assert target.stat().st_uid == 0
+            assert target.stat().st_mode & 0o777 == 0o755
+        finally:
+            state.unlink()
         configure('7')
         assert run().returncode != 0
         configure()

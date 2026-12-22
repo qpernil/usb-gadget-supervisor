@@ -20,6 +20,15 @@ launch the file must be a root-owned, non-symlink regular file without set-ID
 bits or group/other write permission. `--check-profile` validates the schema
 without root or hardware. Launch settings have no CLI overrides.
 
+Every ancestor of a launch profile, worker executable or BSC kernel
+artifact must be a real root-owned directory without group or other write
+permission or set-ID bits. Install workers under a protected system path
+such as `/opt`. A user checkout or a path under `/tmp` cannot serve as
+the launch path. State and runtime directories must be direct children of
+`/var/lib` and `/run`, respectively. The supervisor opens each final
+directory without following symlinks and sets mode and ownership through
+that descriptor.
+
 `mode = "usb"` is the default. `mode = "device"` launches an ordinary
 executable with one character device or managed BSC target explicitly mapped
 as `fd = 3`. Device

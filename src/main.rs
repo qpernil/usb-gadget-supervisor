@@ -57,6 +57,10 @@ fn main() {
 
 fn run() -> io::Result<()> {
     let options = cli::parse(env::args().skip(1))?;
+    #[cfg(target_os = "linux")]
+    if !options.check_profile {
+        runtime::validate_root_owned_file(&options.profile, "profile")?;
+    }
     let profile = profile::Profile::load(&options.profile)?;
     if options.check_profile {
         println!("profile {} is valid", profile.name);

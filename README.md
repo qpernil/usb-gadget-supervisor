@@ -187,12 +187,12 @@ persistent startup error then leaves the unit failed instead of creating an
 unbounded restart loop. After correcting the cause, restart the unit normally;
 use `systemctl reset-failed` first if systemd still reports the start limit.
 
-This is the only special installation directory. The systemd link under
-`/etc/systemd/system` contains no second copy. Each device repository builds
-its unprivileged worker in place and installs only its root-owned profile into
-`/opt/usb-gadget-supervisor/profiles`. Runtime mounts and persistent state stay
-under `/run`, `/dev`, and `/var/lib`; they are data, not installed program
-copies.
+Install each worker executable in a root-owned directory such as
+`/opt/usb-gadget-supervisor`. Set its absolute installed path in the
+root-owned profile. Every parent of the executable and profile must be
+root-owned, free of symlinks and protected against group and other writes.
+The service hides home directories. A profile pointing into a developer
+checkout usually fails these checks.
 
 For example, after cloning and building `virtual-trezor`, its installation is:
 
@@ -208,12 +208,10 @@ sudo systemctl enable --now \
   usb-gadget-supervisor@virtual-trezor.service
 ```
 
-Set the temporary profile's `worker.command` and `worker.run_as` for that host;
-keep machine-local paths out of the checked-in neutral template. The installed
-profile points directly to the worker in that clone's build directory.
-Updating the worker is therefore `git pull`, rebuild, and restart. Only profile
-changes require reinstalling the profile. Since one UDC can expose only one
-identity, stop the currently active profile before starting another one.
+Set `worker.command` and `worker.run_as` in the local profile for that host.
+On updates, install the rebuilt executable at the same trusted path and
+restart the service. Reinstall the profile when it changes. One UDC can
+expose only one identity, so stop the active profile before starting another.
 
 The worker file may be owned by root or by `run_as`. It may also be writable by
 the `run_as` primary group, which accommodates a normal collaborative build
