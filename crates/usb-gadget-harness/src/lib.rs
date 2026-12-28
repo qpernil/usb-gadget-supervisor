@@ -96,6 +96,7 @@ pub struct EndpointDescriptor {
 pub struct HostEndpoint {
     socket: UnixDatagram,
     descriptor: EndpointDescriptor,
+    raw: bool,
 }
 impl HostEndpoint {
     pub fn descriptor(&self) -> EndpointDescriptor {
@@ -108,6 +109,10 @@ impl HostEndpoint {
                 "invalid host OUT transfer",
             ));
         }
+        if self.raw {
+            self.socket.send(bytes)?;
+            return Ok(());
+        }
         transport::send_transfer(&self.socket, bytes)
     }
     pub fn receive(&self) -> io::Result<Vec<u8>> {
@@ -117,7 +122,19 @@ impl HostEndpoint {
                 "host receive requires IN endpoint",
             ));
         }
+        if self.raw {
+            let mut bytes = vec![0; MAX_TRANSFER_LENGTH];
+            let len = self.socket.recv(&mut bytes)?;
+            bytes.truncate(len);
+            return Ok(bytes);
+        }
         receive_transfer(&self.socket)
+    }
+    fn event(&self, enabled: bool) -> io::Result<()> {
+        if self.raw {
+            return Ok(());
+        }
+        transport::event(&self.socket, enabled)
     }
     pub fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
         self.socket.set_read_timeout(Some(timeout))
@@ -279,6 +296,15 @@ impl Harness {
         self.accept_configuration(record)
     }
     pub fn accept_configuration(&mut self, record: Record) -> io::Result<UsbPersonality> {
+        self.install_endpoints(record, false)
+    }
+    /// Accept a personality from a worker that reads/writes plain packets.
+    /// Bus events travel only on FD 3. The worker must stop its own I/O on
+    /// quiesce, since sockets cannot reproduce FunctionFS cancellation.
+    pub fn accept_raw_configuration(&mut self, record: Record) -> io::Result<UsbPersonality> {
+        self.install_endpoints(record, true)
+    }
+    fn install_endpoints(&mut self, record: Record, raw: bool) -> io::Result<UsbPersonality> {
         if record.kind != Kind::Configure
             || record.generation != self.generation
             || record.request_id == 0
@@ -300,7 +326,9 @@ impl Harness {
         let mut host_endpoints = BTreeMap::new();
         for descriptor in descriptors {
             let (host, worker) = datagram_pair()?;
-            transport::initialize(&host, HandleKind::Endpoint)?;
+            if !raw {
+                transport::initialize(&host, HandleKind::Endpoint)?;
+            }
             host.set_read_timeout(Some(TIMEOUT))?;
             host.set_write_timeout(Some(TIMEOUT))?;
             body.extend_from_slice(&[descriptor.address, descriptor.transfer_type]);
@@ -311,6 +339,7 @@ impl Harness {
                 HostEndpoint {
                     socket: host,
                     descriptor,
+                    raw,
                 },
             );
         }
@@ -331,7 +360,7 @@ impl Harness {
             UsbBusEvent::Enable | UsbBusEvent::Disable | UsbBusEvent::Unbind
         ) {
             for endpoint in self.endpoints.values() {
-                transport::event(&endpoint.socket, event == UsbBusEvent::Enable)?;
+                endpoint.event(event == UsbBusEvent::Enable)?;
             }
         }
         if event == UsbBusEvent::Enable {
@@ -383,7 +412,7 @@ impl Harness {
     /// Cancels simulated endpoint I/O, as UDC detachment does for FunctionFS.
     pub fn retire_endpoints(&self) -> io::Result<()> {
         for endpoint in self.endpoints.values() {
-            transport::event(&endpoint.socket, false)?;
+            endpoint.event(false)?;
         }
         Ok(())
     }
@@ -543,6 +572,32 @@ fn endpoints(configuration: &[u8]) -> io::Result<Vec<EndpointDescriptor>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn raw_endpoints_preserve_packet_boundaries_without_transport_tags() {
+        let (socket, peer) = datagram_pair().unwrap();
+        peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut ep = HostEndpoint {
+            socket,
+            descriptor: EndpointDescriptor {
+                address: 1,
+                transfer_type: 3,
+                max_packet_size: 64,
+            },
+            raw: true,
+        };
+        ep.event(true).unwrap();
+        ep.send(b"out").unwrap();
+        let mut buf = [0; 64];
+        let len = peer.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"out");
+        ep.descriptor.address = 0x81;
+        peer.send(b"in").unwrap();
+        peer.send(b"next").unwrap();
+        assert_eq!(ep.receive().unwrap(), b"in");
+        assert_eq!(ep.receive().unwrap(), b"next");
+    }
+
     #[test]
     fn descriptor_parser_rejects_truncation_and_duplicates() {
         let mut descriptor = vec![

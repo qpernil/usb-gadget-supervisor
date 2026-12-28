@@ -22,6 +22,16 @@ child when dropped, including during test failure. Supplied local-resource
 capabilities and sink peers remain alive for the worker incarnation. Drop the
 harness before its directory. Dropping `TestDirectory` removes its state and logs.
 
+## Workers using direct endpoint I/O
+
+For a worker that uses ordinary Linux `read` and `write` on its endpoint
+files, use `Resource::File` for the device handles and pass its nonempty
+`Configure` record to `accept_raw_configuration`. Each endpoint datagram
+then carries exactly one USB transfer. The control socket still carries
+the production records, including bus events, descriptor transfers and
+quiesce. The worker must cancel its own blocking I/O on shutdown. This path
+does not simulate kernel cancellation or generate GPIO events.
+
 ## Handle compatibility
 
 The supervisor and harness share the control envelope and descriptor-ownership
@@ -45,7 +55,7 @@ There is no runtime backend selection:
 - Simulated handles carry a kind declaration. Endpoint records contain tagged
   opaque transfers or enable/disable events. Empty data represents a USB ZLP;
   partial file reads retain the rest of a transfer. Transfers are bounded to
-  65,536 bytes. The harness sends cancellation on disable/unbind/quiesce, as the
+  65,536 bytes. The default framed transport sends cancellation on disable/unbind/quiesce, as the
   kernel does for FunctionFS, so worker lifecycle logic needs no special branch.
 - Digital inputs start released. The test sends a framed zero or one for an
   explicit level. The adapter exposes the GPIO edge layout and shared current
