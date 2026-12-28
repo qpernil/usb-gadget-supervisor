@@ -427,6 +427,18 @@ impl Harness {
         self.endpoints.clear();
         Ok(())
     }
+    /// Request graceful termination without closing the supervisor channel.
+    pub fn terminate(&mut self) -> io::Result<ExitStatus> {
+        if let Some(status) = self.child.try_wait()? {
+            return Ok(status);
+        }
+        // SAFETY: This harness owns the unreaped child, so its PID cannot be reused.
+        if unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.wait_for_exit()
+    }
+
     pub fn wait_for_exit(&mut self) -> io::Result<ExitStatus> {
         let deadline = Instant::now() + TIMEOUT;
         loop {

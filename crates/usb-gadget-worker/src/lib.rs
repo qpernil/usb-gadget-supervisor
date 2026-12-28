@@ -4,6 +4,8 @@
 pub mod control;
 mod discovery;
 #[cfg(unix)]
+pub mod runtime;
+#[cfg(unix)]
 pub mod unix;
 pub use discovery::{SetupPacket, discover};
 

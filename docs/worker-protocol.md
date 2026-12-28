@@ -169,6 +169,22 @@ generation shutdown before the worker returns `Quiesced`.
 See [USB lifecycle](usb-lifecycle.md) for host sleep,
 reset, disconnect, and power-loss behavior.
 
+## Shared Rust worker runtime
+
+The YubiKey and YubiHSM workers use `usb_gadget_worker::runtime` to validate
+inherited resources and endpoint layouts, handle control records, and retire
+each generation. The device supplies its endpoint layout, bus and setup
+handlers, and stop hook. The hook joins endpoint threads and flushes state
+before the runtime sends `Quiesced`. Generation shutdown cannot clear a
+process-wide shutdown request.
+
+The control loop polls the supervisor and KEY3 together, checking for process
+shutdown at least every 250 ms while idle, including while USB is absent.
+The `usb_gadget_worker_io` input adapter drains queued edges and samples the
+current level again after quiescence. The same crate supplies common serial,
+display and persistence options for the two workers. The wire protocol does
+not require other workers to use these helpers.
+
 ## Startup and reconfiguration
 
 Startup is:
