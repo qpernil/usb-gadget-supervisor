@@ -145,7 +145,34 @@ The supervisor:
 It will not implement FIDO, CCID, Trezor, YubiHSM, cryptography, key storage, or
 device UI. Those concerns stay in the worker repositories.
 
-## Build
+## Download for 64-bit Raspberry Pi OS
+
+Download `usb-gadget-supervisor-arm64.tar.gz` from a trusted
+[CI run on main](https://github.com/qpernil/usb-gadget-supervisor/actions/workflows/ci.yml?query=branch%3Amain)
+within 90 days. The archive contains the Linux release executable, matching
+systemd template, licenses, profile documentation and exact source revisions
+in `SOURCES`. Verify it in a clean directory before installing.
+
+```sh
+tar -xzf usb-gadget-supervisor-arm64.tar.gz
+cd usb-gadget-supervisor-arm64
+sha256sum --check --quiet SHA256SUMS
+```
+
+Continue with [installation](#installation) from that directory. For Virtual
+Trezor, download the [worker archive and profiles](https://github.com/qpernil/virtual-trezor/blob/main/docs/deployment.md#download-an-arm64-worker)
+for the desired model. These packages require no compilation on the Pi.
+They do not include board configuration, user accounts or optional BSC
+kernel modules. The Virtual Trezor USB profiles do not require those modules.
+
+CI checks the extracted supervisor on the official 64-bit Raspberry Pi OS
+Lite (Debian 13) filesystem using the ARM64 runner's kernel. It validates
+the Virtual Trezor profile templates and launches an unprivileged test
+worker in device mode with `/dev/null` on FD 3. This exercises privilege
+dropping, descriptor inheritance and cleanup. USB mode uses a control socket
+on FD 3 and requires the [hardware checks](docs/raspberry-pi-validation.md).
+
+## Build from source
 
 Rust 1.95 or later is required. The binary is Linux-only, while profile and
 wire-format tests, the separate worker I/O compatibility library, and the separate
@@ -166,13 +193,18 @@ substituting that directory for `target/release/` below. Build that artifact on
 `build-host` and publish it through the canonical Mac repository. Every other lab
 host builds locally and installs its own `target/release/usb-gadget-supervisor`.
 
-Install the privileged boundary in one root-owned directory:
+## Installation
+
+Run these commands from the verified archive directory or the source tree.
+For a source build, replace `./usb-gadget-supervisor` with
+`target/release/usb-gadget-supervisor`. Keep the executable and systemd
+template in a root-owned directory.
 
 ```sh
 sudo install -d -o root -g root -m 0755 \
   /opt/usb-gadget-supervisor/profiles
 sudo install -o root -g root -m 0755 \
-  target/release/usb-gadget-supervisor \
+  ./usb-gadget-supervisor \
   /opt/usb-gadget-supervisor/usb-gadget-supervisor
 sudo install -o root -g root -m 0644 \
   systemd/usb-gadget-supervisor@.service \
@@ -194,7 +226,8 @@ root-owned, free of symlinks and protected against group and other writes.
 The service hides home directories. A profile pointing into a developer
 checkout usually fails these checks.
 
-For example, after cloning and building `virtual-trezor`, its installation is:
+For example, from the extracted Trezor One worker directory or the
+`virtual-trezor` checkout, configure the profile for the installed worker.
 
 ```sh
 cp profiles/virtual-trezor.toml /tmp/virtual-trezor.toml

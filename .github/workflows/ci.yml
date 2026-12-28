@@ -80,3 +80,49 @@ jobs:
       - name: Check minimum supported Rust version
         run: cargo check --locked --workspace --all-targets
         working-directory: usb-gadget-supervisor
+
+  arm64:
+    name: Raspberry Pi OS Lite (ARM64)
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: usb-gadget-supervisor
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: usb-gadget-supervisor
+      - uses: actions/checkout@v7
+        with:
+          repository: qpernil/raspberry-pi-i2c-target
+          path: raspberry-pi-i2c-target
+      - uses: actions/checkout@v7
+        with:
+          repository: qpernil/display-backends
+          path: display-backends
+      - name: Check out Virtual Trezor profile templates for validation
+        uses: actions/checkout@v7
+        with:
+          repository: qpernil/virtual-trezor
+          path: virtual-trezor
+          sparse-checkout: profiles
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and package the release supervisor
+        run: |
+          cargo build --release --locked --bin usb-gadget-supervisor
+          ./scripts/package-arm64.sh
+      - name: Cache Raspberry Pi OS Lite 64-bit
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/raspios-lite-arm64.img.xz
+          key: raspios-lite-arm64-${{ hashFiles('usb-gadget-supervisor/scripts/check-raspios.sh') }}
+      - name: Test the archive, systemd template, profiles and device launch
+        run: ./scripts/check-raspios.sh
+      - name: Upload ARM64 supervisor and systemd unit
+        uses: actions/upload-artifact@v7
+        with:
+          path: usb-gadget-supervisor/target/usb-gadget-supervisor-arm64.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 90

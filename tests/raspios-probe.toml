@@ -1,0 +1,27 @@
+# Test-only device-mode worker. USB profiles require a supervisor socket instead.
+schema = 1
+mode = "device"
+name = "raspios-probe"
+
+[worker]
+command = "/usr/bin/dash"
+arguments = ["-eu", "-c", '''
+test "$(id -un)" = nobody
+test "$(id -u)" != 0
+test "$(id -g)" != 0
+grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+test -c /proc/self/fd/3
+test /proc/self/fd/3 -ef /dev/null
+printf 'probe' >&3
+printf 'ready' > "$STATE_DIRECTORY/result"
+''']
+run_as = "nobody"
+state_directory = "/var/lib/raspios-probe"
+runtime_directory = "/run/raspios-probe"
+
+[[resources]]
+type = "character-device"
+name = "test-device"
+path = "/dev/null"
+access = "read-write"
+fd = 3
