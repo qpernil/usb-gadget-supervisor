@@ -140,6 +140,15 @@ Serving
        +-- empty --> unbind -> Quiesce/remove -> await nonempty Configure
 ```
 
+The Rust worker runtime supports fixed personalities with `run` and
+per-publication descriptors with `run_dynamic`. A worker can request
+replacement after completing its host reply. The control loop checks for
+that signal between events and on its 250 ms idle poll. One request ID
+links the replacement declaration, quiescence and next endpoint handoff.
+If a declaration crosses a USB control request, the supervisor finishes
+the old control transfer before processing the declaration. Rejection
+leaves the old endpoints and control layout active.
+
 The worker survives a valid USB reconfiguration. It closes the old generation
 only after `Quiesce` and receives new FDs after the supervisor has rebuilt the
 kernel objects. This is the software equivalent of firmware-driven disconnect,

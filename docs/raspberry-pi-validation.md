@@ -69,9 +69,15 @@ sudo findmnt --task "$supervisor_pid" --types functionfs
 ```
 
 With a data-capable cable attached, the selected UDC should reach
-`configured`. For Virtual YubiKey, confirm full-speed `1050:0406`, product
+`configured`. For a factory Virtual YubiKey, confirm full-speed `1050:0406`, product
 `YubiKey Gadget FIDO+CCID`, no USB serial string, FIDO HID as
 interface 0, and CCID as interface 1.
+For [Management re-enumeration](https://github.com/qpernil/virtual-yubikey/blob/main/docs/management.md#usb-re-enumeration),
+use an isolated virtual key and record the initial USB mask. Disable both
+FIDO protocols with a reboot request and check for CCID alone (`1050:0404`).
+Enable FIDO2 alone and check for HID alone (`1050:0402`). Restore the initial
+mask over HID. After each change confirm the same Management serial, fresh
+endpoint handles, unchanged worker PID and rediscovery in Yubico Authenticator.
 Capture `lsusb -v` and verify the device, configuration, interface, endpoint,
 CCID, and HID descriptors against the worker's accepted CBOR personality in
 `/run/usb-gadget-supervisor`.

@@ -86,7 +86,12 @@ from each device repository:
 cargo test --locked --features worker-harness --test worker_harness
 ```
 
-The virtual YubiKey tests exercise HID framing, U2F/CTAP, CCID/APDU routing,
+For a nonempty replacement, receive the worker's `Configure` record,
+call `quiesce(record.request_id)` and pass that same record to
+`accept_configuration`. Activate the new endpoints before sending traffic.
+
+The virtual YubiKey tests exercise composite, HID-only and CCID-only
+generation changes, HID framing, U2F/CTAP, CCID/APDU routing,
 USB control requests, explicit touch, persisted credential handles, bus events,
 ejection/reinsertion, configuration rejection, and orderly shutdown. Virtual
 YubiHSM tests exercise real bulk frames, ZLPs, malformed requests, session

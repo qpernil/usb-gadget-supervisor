@@ -365,6 +365,7 @@ impl Runtime {
     fn service_ep0(&mut self) -> io::Result<()> {
         const EVENT_LENGTH: usize = 12;
         let mut events = [0_u8; EVENT_LENGTH * 16];
+        let generation = self.generation;
         let ep0 = self
             .usb
             .as_ref()
@@ -396,13 +397,26 @@ impl Runtime {
             for event in events[..length].as_chunks::<EVENT_LENGTH>().0 {
                 match event[8] {
                     0 | 1 | 2 | 3 | 5 | 6 => self.forward_bus_event(event[8])?,
-                    4 => match self.forward_control_request(&event[..8]) {
-                        Ok(()) => {}
-                        Err(error) if control_request_cancelled(&error) => {
-                            eprintln!("usb-gadget-supervisor: USB control request was superseded");
+                    4 => {
+                        // A worker may publish a replacement concurrently with SETUP.
+                        // Complete the old control transfer before changing its EP0.
+                        let mut pending = None;
+                        match self.forward_control_request(&event[..8], &mut pending) {
+                            Ok(()) => {}
+                            Err(error) if control_request_cancelled(&error) => {
+                                eprintln!(
+                                    "usb-gadget-supervisor: USB control request was superseded"
+                                );
+                            }
+                            Err(error) => return Err(error),
                         }
-                        Err(error) => return Err(error),
-                    },
+                        if let Some(declaration) = pending {
+                            self.configure(declaration, false)?;
+                            if self.usb.is_none() || self.generation != generation {
+                                return Ok(());
+                            }
+                        }
+                    }
                     kind => return invalid(format!("unknown FunctionFS event {kind}")),
                 }
             }
@@ -440,7 +454,11 @@ impl Runtime {
         )
     }
 
-    fn forward_control_request(&mut self, setup: &[u8]) -> io::Result<()> {
+    fn forward_control_request(
+        &mut self,
+        setup: &[u8],
+        pending: &mut Option<Record>,
+    ) -> io::Result<()> {
         let direction_in = setup[0] & 0x80 != 0;
         let transfer_length = u16::from_le_bytes([setup[6], setup[7]]) as usize;
         let mut body = Vec::with_capacity(8 + if direction_in { 0 } else { transfer_length });
@@ -473,7 +491,7 @@ impl Runtime {
         control.set_read_timeout(Some(Duration::from_millis(
             self.profile.worker.readiness_timeout_ms,
         )))?;
-        let response = protocol::receive(control);
+        let response = protocol::control_reply(|| protocol::receive(control), pending);
         control.set_read_timeout(None)?;
         let response = response?;
         if response.kind != Kind::UsbControlResponse

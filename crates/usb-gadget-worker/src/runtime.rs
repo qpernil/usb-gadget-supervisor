@@ -70,6 +70,11 @@ pub trait Worker {
         Ok(())
     }
     fn ready(&self, _generation: u32) {}
+    /// Checked on the control thread between events and on the 250 ms idle poll.
+    /// Consume each request once. Signal only after the host's final transfer has completed.
+    fn take_replacement_request(&self, _runtime: &Self::Runtime) -> bool {
+        false
+    }
 }
 
 fn send(channel: &WorkerEndpoint<'_>, record: &Record) -> io::Result<()> {
@@ -185,10 +190,15 @@ pub fn endpoint_files<const N: usize>(
 enum Event {
     Record(Record),
     Button,
+    Replace,
     Exit,
 }
 
-fn next_event(channel: &WorkerEndpoint<'_>, button: Option<&impl AsRawFd>) -> io::Result<Event> {
+fn next_event(
+    channel: &WorkerEndpoint<'_>,
+    button: Option<&impl AsRawFd>,
+    replace: impl Fn() -> bool,
+) -> io::Result<Event> {
     let mut fds =
         [channel.as_raw_fd(), button.map_or(-1, AsRawFd::as_raw_fd)].map(|fd| libc::pollfd {
             fd,
@@ -196,6 +206,9 @@ fn next_event(channel: &WorkerEndpoint<'_>, button: Option<&impl AsRawFd>) -> io
             revents: 0,
         });
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        if replace() {
+            return Ok(Event::Replace);
+        }
         if unix::poll(&mut fds[..if button.is_some() { 2 } else { 1 }], 250)?.is_none() {
             continue;
         }
@@ -226,6 +239,24 @@ fn next_event(channel: &WorkerEndpoint<'_>, button: Option<&impl AsRawFd>) -> io
 pub fn run<W: Worker, F: AsFd + AsRawFd>(
     worker: &W,
     personality: &[u8],
+    button: F,
+    pressed: fn(&mut F) -> io::Result<bool>,
+) -> io::Result<()> {
+    run_dynamic(worker, |_| Ok(personality.to_vec()), button, pressed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Publication {
+    Insertion,
+    Replacement,
+}
+
+/// Build each personality at publication time. A replacement is published
+/// while the old generation still serves control requests. Its Configure ID
+/// spans Quiesce, Quiesced, UsbEndpoints and Serving.
+pub fn run_dynamic<W: Worker, F: AsFd + AsRawFd>(
+    worker: &W,
+    mut personality: impl FnMut(Publication) -> io::Result<Vec<u8>>,
     mut button: F,
     pressed: fn(&mut F) -> io::Result<bool>,
 ) -> io::Result<()> {
@@ -233,30 +264,29 @@ pub fn run<W: Worker, F: AsFd + AsRawFd>(
     unix::set_nonblocking(&button)?;
     let mut generation = 0;
     let mut request = 0_u32;
-    let mut present = !pressed(&mut button)?;
-    loop {
-        if STOP_REQUESTED.load(Ordering::Relaxed) {
+    if pressed(&mut button)? {
+        request = next_request(request)?;
+        publish(&channel, worker, generation, request, &[])?;
+        if !wait_for_release(&channel, &mut button, pressed)? {
             return Ok(());
         }
-        request = next_request(request)?;
-        publish(
-            &channel,
-            worker,
-            generation,
-            request,
-            if present { personality } else { &[] },
-        )?;
-        if !present {
-            if !wait_for_release(&channel, &mut button, pressed)? {
-                return Ok(());
-            }
-            present = true;
-            continue;
+    }
+    let mut replacing = false;
+    while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        if !replacing {
+            request = next_request(request)?;
+            publish(
+                &channel,
+                worker,
+                generation,
+                request,
+                &personality(Publication::Insertion)?,
+            )?;
         }
-        let record = match next_event(&channel, None::<&F>)? {
+        let record = match next_event(&channel, None::<&F>, || false)? {
             Event::Exit => return Ok(()),
             Event::Record(record) => record,
-            Event::Button => unreachable!(),
+            Event::Button | Event::Replace => unreachable!(),
         };
         if record.kind == Kind::ConfigurationRejected {
             return invalid(format!(
@@ -265,12 +295,13 @@ pub fn run<W: Worker, F: AsFd + AsRawFd>(
             ));
         }
         if record.kind != Kind::UsbEndpoints
-            || record.generation == 0
+            || Some(record.generation) != generation.checked_add(1)
             || record.request_id != request
         {
             return invalid("expected USB endpoints for the published personality");
         }
         generation = record.generation;
+        replacing = false;
         QUIESCING.store(false, Ordering::Relaxed);
         let lifecycle = Arc::new(EndpointLifecycle::new());
         let runtime = worker.start(record, lifecycle.clone())?;
@@ -282,7 +313,22 @@ pub fn run<W: Worker, F: AsFd + AsRawFd>(
             worker.ready(generation);
             let mut ejecting = false;
             loop {
-                let record = match next_event(&channel, (!ejecting).then_some(&button))? {
+                let record = match next_event(&channel, (!ejecting).then_some(&button), || {
+                    !ejecting && worker.take_replacement_request(&runtime)
+                })? {
+                    Event::Replace => {
+                        request = next_request(request)?;
+                        publish(
+                            &channel,
+                            worker,
+                            generation,
+                            request,
+                            &personality(Publication::Replacement)?,
+                        )?;
+                        replacing = true;
+                        ejecting = true;
+                        continue;
+                    }
                     Event::Exit => return Ok(None),
                     Event::Button => {
                         if pressed(&mut button)? {
@@ -299,6 +345,14 @@ pub fn run<W: Worker, F: AsFd + AsRawFd>(
                 }
                 let id = record.request_id;
                 match record.kind {
+                    Kind::ConfigurationRejected if replacing && id == request => {
+                        eprintln!(
+                            "supervisor rejected replacement USB personality: {}",
+                            String::from_utf8_lossy(&record.body)
+                        );
+                        replacing = false;
+                        ejecting = false;
+                    }
                     Kind::UsbBusEvent if id == 0 => {
                         let (event, activation) = UsbBusEvent::decode(&record.body)?;
                         if event == UsbBusEvent::Enable {
@@ -334,10 +388,11 @@ pub fn run<W: Worker, F: AsFd + AsRawFd>(
             &channel,
             &Record::new(Kind::Quiesced, generation, id, Vec::new()),
         )?;
-        if id == 0 || !wait_for_release(&channel, &mut button, pressed)? {
+        if id == 0 || (!replacing && !wait_for_release(&channel, &mut button, pressed)?) {
             return Ok(());
         }
     }
+    Ok(())
 }
 
 fn publish(
@@ -367,7 +422,8 @@ fn wait_for_release<F: AsRawFd>(
 ) -> io::Result<bool> {
     // Release may have happened while endpoints were being retired.
     while pressed(button)? {
-        match next_event(channel, Some(button))? {
+        match next_event(channel, Some(button), || false)? {
+            Event::Replace => unreachable!(),
             Event::Exit => return Ok(false),
             Event::Button => {}
             Event::Record(record) => {
