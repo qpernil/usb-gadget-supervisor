@@ -32,6 +32,11 @@ Device protocol logic remains in workers and cores; device-specific scenarios re
 profile boundaries are unchanged. Embedded integrations call cores directly.
 See [worker harness](worker-harness.md) for details and limits.
 
+The [native macOS USB proposal](macos-usb-supervisor.md) describes a separate
+supervisor that would present workers to the Mac's USB stack and handle
+endpoint data in user space. The harness alone does not enumerate a device
+on the host.
+
 ## Ownership
 
 | Resource or decision | Owner |

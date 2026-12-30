@@ -281,6 +281,7 @@ stay entirely inside the device worker. See the
 ## Documents
 
 - [Architecture](docs/architecture.md)
+- [Native USB Device Emulation on macOS (proposal)](docs/macos-usb-supervisor.md)
 - [Worker protocol](docs/worker-protocol.md)
 - [USB lifecycle and host sleep](docs/usb-lifecycle.md)
 - [Profile format](docs/profile-format.md)
