@@ -187,11 +187,17 @@ cargo build --release --locked
 cargo test --locked --workspace
 ```
 
-Only the memory-constrained lab hosts `i2c-target-1` and `i2c-target-2` use
-the checksummed binary in [`prebuilt/aarch64/`](prebuilt/aarch64/README.md),
-substituting that directory for `target/release/` below. Build that artifact on
-`build-host` and publish it through the canonical Mac repository. Every other lab
-host builds locally and installs its own `target/release/usb-gadget-supervisor`.
+For `aarch64-unknown-linux-gnu`, [build.rs](build.rs) passes
+`-Wl,--fix-cortex-a53-843419` to the supervisor's final link. This covers
+both native and cross builds for the Pi 3 without requiring global
+`RUSTFLAGS`. Other targets and workspace binaries are unaffected.
+
+The memory-constrained lab hosts `i2c-target-1` and `i2c-target-2` use the
+[checksummed ARM64 prebuilt](prebuilt/aarch64/README.md). Build it on
+`build-host` or cross-compile on the Mac, then publish it through the
+canonical Mac repository. On those Pis, verify the checksum and substitute
+`prebuilt/aarch64/usb-gadget-supervisor` for `./usb-gadget-supervisor` below.
+Other lab hosts build locally.
 
 ## Installation
 

@@ -18,8 +18,8 @@ On a Raspberry Pi 3B+ with Linux `6.18.65+rpt-rpi-v8` and systemd 257.13,
 requires separate tests.
 
 The following checks passed with the template's sandbox directives applied
-to transient services. The supervisor was the [ARM64 prebuilt](../prebuilt/aarch64/README.md)
-from `7562838`. The tests used resource limits, a unique root-owned profile
+to transient services. The tests used the ARM64 supervisor built from
+`7562838`, resource limits, a unique root-owned profile
 and a disposable directory bind-mounted over `/var/lib` for isolation.
 Verify a marker inside that mount **before** starting the supervisor.
 `ReadWritePaths=/var/lib` alone exposes the host state directory.
